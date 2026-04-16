@@ -1,7 +1,6 @@
 import sys
 import re
 import os
-import pexpect
 
 
 PROMPT_MARKER = "###PROMPT###"
@@ -51,6 +50,7 @@ class _BaseTerminal:
 class _LinuxTerminal(_BaseTerminal):
 
     def __init__(self):
+        import pexpect
         self.shell = pexpect.spawnu("/bin/bash", echo=False, timeout=30)
         self._ssh_depth = 0  # How many nested SSH sessions we're in
         self._remote_prompt = None  # Prompt pattern for remote sessions (set after SSH handshake)
@@ -236,7 +236,7 @@ class _WindowsTerminal(_BaseTerminal):
 
     def _send_and_wait(self, command: str, startup=False) -> str:
         self.shell.write(command + "\r\n")
-        return self._read_until_prompt(timeout=10 if startup else 30)
+        return self._read_until_prompt(timeout=20 if startup else 30)
 
     def run(self, command: str, *, password: str | None = None, timeout: int | None = 30) -> tuple[str, int]:
         output = self._send_and_wait(command)
@@ -276,6 +276,7 @@ class _WindowsPowerShellTerminal(_WindowsTerminal):
         ps = "powershell.exe"
         self.shell = PtyProcess.spawn(ps)
         self._buffer = ""
+        self._ssh_depth = 0
         self._init_shell()
 
     def _init_shell(self):
@@ -318,7 +319,12 @@ def Terminal(prefer_powershell: bool = False) -> _BaseTerminal:
     
 
 def main():
-    with Terminal(prefer_powershell=False) as term:
+    import argparse
+    parser = argparse.ArgumentParser(description="Interactive terminal wrapper")
+    parser.add_argument("--powershell", action="store_true", help="Use PowerShell instead of cmd.exe (Windows only)")
+    args = parser.parse_args()
+
+    with Terminal(prefer_powershell=args.powershell) as term:
         print("Interactive terminal. Type commands to execute. Type 'exit' or press Ctrl+C to quit.")
         print("Supports nested SSH sessions. For example: ssh user@host")
         print("Note: For SSH commands, you can provide the password interactively if needed.\n")
@@ -348,7 +354,7 @@ def main():
                 print(f"[exit code: {code}]\n")
             except SSHError as e:
                 print(f"[SSH error: {e}]\n")
-            except pexpect.TIMEOUT:
+            except TimeoutError:
                 print("[Timeout: command took too long]\n")
 
 
