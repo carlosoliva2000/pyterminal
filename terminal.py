@@ -1,10 +1,21 @@
 import sys
 import re
 import os
+import queue
+import threading
 
 
 PROMPT_MARKER = "###PROMPT###"
-ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*[mABCDEFGHJKSTfhilnprsu]')
+# Halves used to build the marker inside shell init commands without the
+# command text itself containing PROMPT_MARKER (which would trigger a false
+# early return in _read_until_prompt).
+_MARKER_H1 = PROMPT_MARKER[:8]   # "###PROMP"
+_MARKER_H2 = PROMPT_MARKER[8:]   # "T###"
+
+ANSI_ESCAPE = re.compile(
+    r'\x1b\[[0-9;?]*[mABCDEFGHJKSTfhilnprsu]'   # CSI sequences (added ? for \x1b[?25l/h)
+    r'|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)'         # OSC sequences (window title, etc.)
+)
 
 # Patterns for interactive sessions (SSH handshake)
 _PATTERN_HOST_KEY    = r"yes/no\)?"
@@ -200,62 +211,146 @@ class _LinuxTerminal(_BaseTerminal):
 
 
 class _WindowsTerminal(_BaseTerminal):
-    """Implemented with pywinpty for Windows."""
+    """cmd.exe implementation. Uses explicit `echo PROMPT_MARKER` as sentinel
+    because cmd.exe in VT mode never emits the prompt text into the PTY stream."""
+
+    _SHELL_EXE = None  # None → use COMSPEC. Subclasses override this.
 
     def __init__(self):
         from winpty import PtyProcess
-        shell = os.environ.get("COMSPEC", "cmd.exe")
+        shell = self._SHELL_EXE or os.environ.get("COMSPEC", "cmd.exe")
         self.shell = PtyProcess.spawn(shell)
-        self._buffer = ""
         self._ssh_depth = 0
+        self._queue: queue.Queue = queue.Queue()
+        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader_thread.start()
         self._init_shell()
 
-    def _init_shell(self):
-        # Prompt setup
-        self._send_and_wait(f"PROMPT {PROMPT_MARKER} $S", startup=True)
-        # Disable command echoes
-        self._send_and_wait("@echo off", startup=True)
+    def _reader_loop(self):
+        """Background thread: feeds PTY output into _queue so read() never blocks the main thread."""
+        while True:
+            try:
+                chunk = self.shell.read(1024)
+                if chunk:
+                    self._queue.put(chunk)
+            except EOFError:
+                break
+            except Exception:
+                break
 
-    def _read_until_prompt(self, timeout: float = 30.0) -> str:
+    def _wait_for_default_prompt(self, timeout: float = 15.0):
+        """Drain startup output until the default shell prompt (line ending with '>') appears."""
         import time
         start = time.time()
         buf = ""
         while time.time() - start < timeout:
             try:
-                chunk = self.shell.read(1024)
-                if chunk:
-                    buf += chunk
-                    if PROMPT_MARKER in buf:
-                        # Return everything before the last prompt
-                        parts = buf.split(PROMPT_MARKER)
-                        return ANSI_ESCAPE.sub("", "".join(parts[:-1])).strip()
-            except EOFError:
+                chunk = self._queue.get(timeout=0.5)
+                buf += chunk
+                if re.search(r'>\s*$', ANSI_ESCAPE.sub("", buf)):
+                    return
+            except queue.Empty:
+                pass
+
+    def _read_until_prompt(self, timeout: float = 30.0) -> str:
+        """Read queue until PROMPT_MARKER appears in the ANSI-cleaned output.
+        Checking the cleaned string prevents OSC title sequences (which cmd.exe
+        sets to the running command name, sometimes including PROMPT_MARKER) from
+        triggering a false early return."""
+        import time
+        start = time.time()
+        buf = ""
+        while True:
+            elapsed = time.time() - start
+            if elapsed >= timeout:
                 break
-            time.sleep(0.02)
+            try:
+                chunk = self._queue.get(timeout=min(timeout - elapsed, 0.5))
+                buf += chunk
+                cleaned = ANSI_ESCAPE.sub("", buf)
+                if PROMPT_MARKER in cleaned:
+                    parts = cleaned.split(PROMPT_MARKER)
+                    return "".join(parts[:-1]).strip()
+            except queue.Empty:
+                continue
         raise TimeoutError(f"Prompt not detected within {timeout} seconds")
 
-    def _send_and_wait(self, command: str, startup=False) -> str:
-        self.shell.write(command + "\r\n")
-        return self._read_until_prompt(timeout=20 if startup else 30)
+    def _init_shell(self):
+        self._wait_for_default_prompt()
+        # Store marker halves as cmd variables. This way every sentinel command
+        # uses %__h1%%__h2% instead of the literal PROMPT_MARKER, so the PTY
+        # echo of the command never contains PROMPT_MARKER, preventing false
+        # early returns in _read_until_prompt.
+        self.shell.write(
+            f"@echo off\r\n"
+            f"set __h1={_MARKER_H1}\r\n"
+            f"set __h2={_MARKER_H2}\r\n"
+            f"echo %__h1%%__h2%\r\n"
+        )
+        self._read_until_prompt(timeout=15)
+
+    def _send_and_wait(self, command: str, startup: bool = False) -> str:
+        _sentinel = "echo %__h1%%__h2%"
+        self.shell.write(f"{command}\r\n{_sentinel}\r\n")
+        raw = self._read_until_prompt(timeout=20 if startup else 30)
+        # Strip the PTY echo of the sentinel line from the result
+        if _sentinel in raw:
+            raw = raw[:raw.rfind(_sentinel)].strip()
+        return raw
 
     def run(self, command: str, *, password: str | None = None, timeout: int | None = 30) -> tuple[str, int]:
-        output = self._send_and_wait(command)
+        # Sentinel appends %ERRORLEVEL% to the marker so the exit code appears
+        # right after PROMPT_MARKER in the actual output.
+        # Using variables avoids PROMPT_MARKER appearing in the typed command text
+        # (which the PTY would echo), preventing false early returns.
+        _sentinel = "echo %__h1%%__h2%%ERRORLEVEL%"
+        self.shell.write(f"{command}\r\n{_sentinel}\r\n")
+        output, exit_code = self._read_and_parse_code(timeout=timeout or 30)
 
-        # Capture the exit code using %ERRORLEVEL% in cmd.exe
-        code_out = self._send_and_wait("echo %ERRORLEVEL%")
-        try:
-            exit_code = int(code_out.splitlines()[-1].strip())
-        except (ValueError, IndexError):
-            exit_code = -1
-
-        # Clean the echo of the command itself (cmd.exe repeats it even with @echo off)
+        # Strip the PTY echo of the sentinel line from the output
+        if _sentinel in output:
+            output = output[:output.rfind(_sentinel)].strip()
+        # Strip the PTY echo of the original command from the first output line
         lines = output.splitlines()
         if lines and command.strip().lower() in lines[0].lower():
             lines = lines[1:]
-        output = "\n".join(lines).strip()
+        return "\n".join(lines).strip(), exit_code
 
-        return output, exit_code
-    
+    def _read_and_parse_code(self, timeout: float = 30.0) -> tuple[str, int]:
+        """Like _read_until_prompt but also extracts the exit code appended after the marker.
+
+        The sentinel is `echo %__h1%%__h2%%ERRORLEVEL%`. Because the PTY echoes the
+        typed command, PROMPT_MARKER may appear twice in the buffer: once in the PTY
+        echo (followed by `%ERRORLEVEL%`, a non-digit) and once in the actual output
+        (followed by the numeric exit code). We skip occurrences where the code is
+        not a digit, so we always land on the real output."""
+        import time
+        start = time.time()
+        buf = ""
+        while True:
+            elapsed = time.time() - start
+            if elapsed >= timeout:
+                break
+            try:
+                chunk = self._queue.get(timeout=min(timeout - elapsed, 0.5))
+                buf += chunk
+                cleaned = ANSI_ESCAPE.sub("", buf)
+                if PROMPT_MARKER in cleaned:
+                    parts = cleaned.split(PROMPT_MARKER)
+                    # Iterate over each occurrence; skip the PTY-echo one
+                    # (where `after` starts with `%ERRORLEVEL%`, not a digit).
+                    for i in range(1, len(parts)):
+                        after = parts[i]
+                        nl = after.find('\n') if '\n' in after else after.find('\r')
+                        if nl == -1:
+                            continue  # newline not yet in buffer, keep reading
+                        code_str = after[:nl].strip()
+                        if code_str.lstrip("-").isdigit():
+                            return "".join(parts[:i]).strip(), int(code_str)
+            except queue.Empty:
+                continue
+        raise TimeoutError(f"Prompt not detected within {timeout} seconds")
+
     @property
     def in_ssh(self) -> bool:
         return self._ssh_depth > 0
@@ -269,34 +364,47 @@ class _WindowsTerminal(_BaseTerminal):
 
 
 class _WindowsPowerShellTerminal(_WindowsTerminal):
-    """Variant that uses PowerShell instead of cmd.exe."""
+    """PowerShell variant. Uses PS's own prompt (set to PROMPT_MARKER) as sentinel
+    instead of explicit echo, since PSReadLine does not interfere after removal."""
 
-    def __init__(self):
-        from winpty import PtyProcess
-        ps = "powershell.exe"
-        self.shell = PtyProcess.spawn(ps)
-        self._buffer = ""
-        self._ssh_depth = 0
-        self._init_shell()
+    _SHELL_EXE = "powershell.exe"
 
     def _init_shell(self):
-        # Prompt setup for PowerShell
-        set_prompt = f'function prompt {{ "{PROMPT_MARKER} " }}'
-        self._send_and_wait(set_prompt, startup=True)
-        self._send_and_wait("Set-PSReadLineOption -HistorySaveStyle SaveNothing 2>$null", startup=True)
+        self._wait_for_default_prompt()
+        # Build PROMPT_MARKER via concatenation so the command text never contains
+        # the marker, preventing a false early return on the command echo.
+        self._send_and_wait(
+            f'$__m = "{_MARKER_H1}" + "{_MARKER_H2}"; function prompt {{ "$__m " }}',
+            startup=True,
+        )
+        # Remove PSReadLine to eliminate character-by-character echo artifacts.
+        # Done AFTER setting the prompt so _read_until_prompt can sync above.
+        self._send_and_wait(
+            "Remove-Module -Name PSReadLine -Force -ErrorAction SilentlyContinue",
+            startup=True,
+        )
+
+    def _send_and_wait(self, command: str, startup: bool = False) -> str:
+        # PowerShell emits PROMPT_MARKER as its prompt after every command,
+        # so no explicit echo sentinel is needed.
+        self.shell.write(command + "\r\n")
+        return self._read_until_prompt(timeout=20 if startup else 30)
 
     def run(self, command: str, *, password: str | None = None, timeout: int | None = 30) -> tuple[str, int]:
         output = self._send_and_wait(command)
-
-        # Capture exit code using $LASTEXITCODE in PowerShell
         code_out = self._send_and_wait("echo $LASTEXITCODE")
+
         try:
             val = code_out.splitlines()[-1].strip()
             exit_code = int(val) if val.lstrip("-").isdigit() else 0
         except (ValueError, IndexError):
             exit_code = 0
 
-        return output, exit_code
+        # Strip PTY echo of the command from the first output line
+        lines = output.splitlines()
+        if lines and command.strip().lower() in lines[0].lower():
+            lines = lines[1:]
+        return "\n".join(lines).strip(), exit_code
     
     def cwd(self) -> str:
         out, _ = self.run("pwd")
