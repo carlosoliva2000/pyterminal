@@ -4,7 +4,7 @@ Non-destructive integration tests for the Windows backends:
   - TestPowerShell → _WindowsPowerShellTerminal (powershell.exe)
 
 Run from the project root with:
-    .venv_win/Scripts/python tests/test_windows_backends.py
+    python tests/test_windows_backends.py
 """
 import sys
 import os
