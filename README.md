@@ -47,4 +47,5 @@ The tests are integration tests for the Linux (bash) and Windows backends (cmd.e
 ```bash
 python tests/test_linux_backend.py
 python tests/test_windows_backends.py
+python tests/test_ssh_windows.py  # Requires configuration of SSH_HOST, SSH_USER, SSH_PASSWORD, and SSH_SUBDIR at the top of the file.
 ```

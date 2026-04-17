@@ -3,6 +3,7 @@ import re
 import os
 import queue
 import threading
+import time
 
 
 PROMPT_MARKER = "###PROMPT###"
@@ -38,7 +39,9 @@ class _BaseTerminal:
         raise NotImplementedError
 
     def cwd(self) -> str:
-        out, _ = self.run("pwd" if sys.platform != "win32" else "cd")
+        # Always use `pwd` when inside an SSH session (even on Windows the remote is Linux).
+        cmd = "pwd" if (sys.platform != "win32" or self.in_ssh) else "cd"
+        out, _ = self.run(cmd)
         return out.splitlines()[-1].strip() if out else "?"
 
     @property
@@ -252,6 +255,150 @@ class _WindowsTerminal(_BaseTerminal):
             except queue.Empty:
                 pass
 
+    def _drain_queue(self, settle_ms: int = 300) -> None:
+        """Discard data already in the queue plus any in-flight bytes.
+
+        Used before sending a password so that stale PTY noise (e.g. an
+        automatic blank-password attempt that was rejected) cannot be mistaken
+        for the response to our real password.
+        """
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        time.sleep(settle_ms / 1000)
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _read_until_pattern(self, patterns: list, timeout: float = 30.0) -> tuple[int, str]:
+        """Read queue until one of the regex patterns matches the cleaned buffer.
+        Returns (matched_index, cleaned_buffer)."""
+        start = time.time()
+        buf = ""
+        while time.time() - start < timeout:
+            remaining = timeout - (time.time() - start)
+            try:
+                chunk = self._queue.get(timeout=min(remaining, 0.5))
+                buf += chunk
+                cleaned = ANSI_ESCAPE.sub("", buf)
+                for i, pat in enumerate(patterns):
+                    if re.search(pat, cleaned):
+                        return i, cleaned
+            except queue.Empty:
+                continue
+        raise TimeoutError(
+            f"SSH: no expected pattern matched within {timeout}s.\n"
+            f"Buffer: {ANSI_ESCAPE.sub('', buf)!r}"
+        )
+
+    @staticmethod
+    def _is_ssh_command(cmd: str) -> bool:
+        first_word = cmd.split()[0] if cmd.split() else ""
+        return first_word == "ssh"
+
+    def _run_ssh(self, command: str, password: str | None = None, timeout: int = 30) -> tuple[str, int]:
+        self.shell.write(f"{command}\r\n")
+
+        patterns = [
+            _PATTERN_HOST_KEY,     # 0 – host-key fingerprint confirmation
+            _PATTERN_PASSWORD,     # 1 – password prompt
+            _PATTERN_REMOTE,       # 2 – logged in (key auth or after password)
+            _PATTERN_WRONG_PASS,   # 3 – bad credentials
+            _PATTERN_CONN_REFUSE,  # 4 – network / host error
+        ]
+
+        i, _ = self._read_until_pattern(patterns, timeout=timeout)
+
+        if i == 0:  # host-key prompt
+            self.shell.write("yes\r\n")
+            i, _ = self._read_until_pattern(
+                [_PATTERN_PASSWORD, _PATTERN_REMOTE, _PATTERN_WRONG_PASS],
+                timeout=timeout,
+            )
+            i = {0: 1, 1: 2, 2: 3}[i]  # remap to original indices
+
+        if i == 1:  # password prompt
+            if not password:
+                password = input("Contraseña requerida para SSH: ")
+                if not password:
+                    raise SSHError("Server requested a password but none was provided.")
+            # Drain any stale PTY noise (e.g. blank-password auto-attempt + "Permission
+            # denied, please try again." + retry prompt) so that the next
+            # _read_until_pattern call only sees the response to our real password.
+            self._drain_queue(settle_ms=300)
+            self.shell.write(f"{password}\r\n")
+            j, _ = self._read_until_pattern(
+                [_PATTERN_REMOTE, _PATTERN_PASSWORD, _PATTERN_WRONG_PASS],
+                timeout=timeout,
+            )
+            if j in (1, 2):
+                raise SSHError("SSH authentication failed: incorrect password or permission denied.")
+        elif i == 3:
+            raise SSHError("SSH authentication failed: permission denied.")
+        elif i == 4:
+            raise SSHError("SSH connection failed: connection refused or host unreachable.")
+
+        # Install PROMPT_MARKER on the remote side.
+        # Build the marker via a shell variable so the command text never contains
+        # the full PROMPT_MARKER string, that would trigger a false early return in
+        # _read_until_prompt when the PTY echoes the command back.
+        self.shell.write(f'export _p={_MARKER_H1}; export PS1="${{_p}}{_MARKER_H2} "\r\n')
+        self._read_until_prompt(timeout=10)
+        # The remote bash often emits the prompt twice (double-prompt artifact).
+        # Drain any trailing PROMPT_MARKER so _run_remote starts with a clean queue.
+        self._drain_queue(settle_ms=200)
+
+        self._ssh_depth += 1
+        return "SSH session established", 0
+
+    def _wait_for_local_shell_return(self, timeout: float = 30.0) -> None:
+        """Wait for the local shell prompt after an SSH session closes.
+
+        CMD's prompt is the system default (ends with '>'), not PROMPT_MARKER,
+        so we use _wait_for_default_prompt here. PowerShell overrides this to
+        use _read_until_prompt because its prompt function always emits PROMPT_MARKER.
+        """
+        self._wait_for_default_prompt(timeout=timeout)
+
+    def _run_remote(self, command: str, timeout: int = 30) -> tuple[str, int]:
+        if command.strip() == "exit":
+            self.shell.write("exit\r\n")
+            self._wait_for_local_shell_return(timeout=timeout)
+            self._ssh_depth -= 1
+            return "SSH session closed", 0
+
+        self.shell.write(f"{command}\r\n")
+        output = self._read_until_prompt(timeout=timeout)
+        # The remote bash often emits the prompt twice (double-prompt artifact).
+        # Drain the second occurrence so it doesn't corrupt the next read.
+        self._drain_queue(settle_ms=40)
+
+        # Strip PTY echo of the command from the first output line
+        lines = output.splitlines()
+        if lines and command.strip().lower() in lines[0].lower():
+            lines = lines[1:]
+        output = "\n".join(lines).strip()
+
+        # Get exit code from the remote Linux shell
+        self.shell.write("echo $?\r\n")
+        code_raw = self._read_until_prompt(timeout=10)
+        # Drain the double-prompt so the next _run_remote starts with a clean queue
+        self._drain_queue(settle_ms=40)
+
+        # Scan lines in reverse for the first numeric value (skip command echo)
+        exit_code = -1
+        for line in reversed(code_raw.splitlines()):
+            stripped = line.strip()
+            if stripped.lstrip("-").isdigit():
+                exit_code = int(stripped)
+                break
+
+        return output, exit_code
+
     def _read_until_prompt(self, timeout: float = 30.0) -> str:
         """Read queue until PROMPT_MARKER appears in the ANSI-cleaned output.
         Checking the cleaned string prevents OSC title sequences (which cmd.exe
@@ -299,6 +446,12 @@ class _WindowsTerminal(_BaseTerminal):
         return raw
 
     def run(self, command: str, *, password: str | None = None, timeout: int | None = 30) -> tuple[str, int]:
+        cmd = command.strip()
+        if self._is_ssh_command(cmd):
+            return self._run_ssh(cmd, password=password, timeout=timeout or 30)
+        if self._ssh_depth > 0:
+            return self._run_remote(cmd, timeout=timeout or 30)
+
         # Sentinel appends %ERRORLEVEL% to the marker so the exit code appears
         # right after PROMPT_MARKER in the actual output.
         # Using variables avoids PROMPT_MARKER appearing in the typed command text
@@ -390,7 +543,18 @@ class _WindowsPowerShellTerminal(_WindowsTerminal):
         self.shell.write(command + "\r\n")
         return self._read_until_prompt(timeout=20 if startup else 30)
 
+    def _wait_for_local_shell_return(self, timeout: float = 30.0) -> None:
+        """PowerShell's prompt function always emits PROMPT_MARKER, so a plain
+        _read_until_prompt is sufficient after SSH exit."""
+        self._read_until_prompt(timeout=timeout)
+
     def run(self, command: str, *, password: str | None = None, timeout: int | None = 30) -> tuple[str, int]:
+        cmd = command.strip()
+        if self._is_ssh_command(cmd):
+            return self._run_ssh(cmd, password=password, timeout=timeout or 30)
+        if self._ssh_depth > 0:
+            return self._run_remote(cmd, timeout=timeout or 30)
+
         output = self._send_and_wait(command)
         code_out = self._send_and_wait("echo $LASTEXITCODE")
 
